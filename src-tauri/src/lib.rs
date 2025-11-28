@@ -5,7 +5,9 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sysinfo::{System, ProcessesToUpdate};
-use tauri::{AppHandle, Manager, Emitter};
+use tauri::{AppHandle, Manager, Emitter, WindowEvent};
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{TrayIconBuilder, TrayIconEvent, MouseButton};
 use tauri_plugin_autostart::ManagerExt;
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
@@ -29,8 +31,10 @@ struct StatusResponse {
 }
 
 const VSCODE_PROCESS_NAME: &str = "Code.exe"; // Windows
-const TRACKING_DURATION_SEC: u64 = 3600; // 1 hour
-const BLOCK_DURATION_SEC: u64 = 1800; // 30 minutes
+// const TRACKING_DURATION_SEC: u64 = 3600; // 1 hour
+const TRACKING_DURATION_SEC: u64 = 30; // 1 minute
+// const BLOCK_DURATION_SEC: u64 = 1800; // 30 minutes
+const BLOCK_DURATION_SEC: u64 = 60; // 30 minutes
 
 fn get_state_path(app: &AppHandle) -> PathBuf {
     app.path().app_data_dir().expect("failed to get app data dir").join("state.json")
@@ -113,6 +117,12 @@ fn get_status(state: tauri::State<Arc<AppState>>) -> StatusResponse {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_autostart::Builder::new().build())
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
         .setup(|app| {
             if cfg!(debug_assertions) {
                 app.handle().plugin(
@@ -124,6 +134,48 @@ pub fn run() {
 
             // Enable autostart
             let _ = app.autolaunch().enable();
+
+            // System Tray Setup
+            let quit_i = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+            let show_i = MenuItem::with_id(app, "show", "Show/Hide", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&show_i, &quit_i])?;
+
+            let _tray = TrayIconBuilder::with_id("tray")
+                .menu(&menu)
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, event| {
+                    match event.id.as_ref() {
+                        "quit" => {
+                            app.exit(0);
+                        }
+                        "show" => {
+                            if let Some(window) = app.get_webview_window("main") {
+                                if window.is_visible().unwrap_or(false) {
+                                    let _ = window.hide();
+                                } else {
+                                    let _ = window.show();
+                                    let _ = window.set_focus();
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click { button: MouseButton::Left, .. } = event {
+                        let app = tray.app_handle();
+                        if let Some(window) = app.get_webview_window("main") {
+                             if window.is_visible().unwrap_or(false) {
+                                    let _ = window.hide();
+                                } else {
+                                    let _ = window.show();
+                                    let _ = window.set_focus();
+                                }
+                        }
+                    }
+                })
+                .icon(app.default_window_icon().unwrap().clone())
+                .build(app)?;
 
             let handle = app.handle().clone();
             let saved = load_state(&handle);
@@ -143,8 +195,24 @@ pub fn run() {
                     let mut sys_lock = state.system.lock().unwrap();
                     sys_lock.refresh_processes(ProcessesToUpdate::All, true);
                     
-                    let is_vscode_running = sys_lock.processes().values().any(|p| p.name() == VSCODE_PROCESS_NAME);
+                    let processes = sys_lock.processes();
+                    let is_vscode_running = processes.values().any(|p| p.name() == VSCODE_PROCESS_NAME);
+                    let is_taskmgr_running = processes.values().any(|p| p.name().to_string_lossy().to_ascii_lowercase().contains("taskmgr"));
                     drop(sys_lock); // Unlock system
+
+                    // Handle Task Manager detection
+                    if let Some(window) = state.app_handle.get_webview_window("main") {
+                        if is_taskmgr_running {
+                            let _ = window.set_focus();
+                            let _ = window.set_always_on_top(true);
+                        } else {
+                            // Optional: Revert always on top if not blocked? 
+                            // For now, let's only revert if we are not in a blocked state (which we haven't fully implemented "always on top" for yet, but let's be safe)
+                            // Actually, the user only asked to be highlighted when task manager is open. 
+                            // I will revert it to false when task manager is closed to restore normal behavior.
+                            let _ = window.set_always_on_top(false);
+                        }
+                    }
 
                     let mut saved_lock = state.state.lock().unwrap();
                     let now = Utc::now();
