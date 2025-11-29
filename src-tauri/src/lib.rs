@@ -10,10 +10,33 @@ use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{TrayIconBuilder, TrayIconEvent, MouseButton};
 use tauri_plugin_autostart::ManagerExt;
 
-#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 struct SavedState {
     block_start_time: Option<DateTime<Utc>>,
-    tracking_start_time: Option<DateTime<Utc>>,
+    accumulated_time_sec: u64,
+    last_seen_time: Option<DateTime<Utc>>,
+    
+    // Settings
+    tracking_duration_sec: u64,
+    block_duration_sec: u64,
+    
+    // Process Monitoring
+    monitored_processes: Vec<String>,
+    is_active: bool,
+}
+
+impl Default for SavedState {
+    fn default() -> Self {
+        Self {
+            block_start_time: None,
+            accumulated_time_sec: 0,
+            last_seen_time: None,
+            tracking_duration_sec: 60 * 60, // Default 60 minutes
+            block_duration_sec: 30 * 60,    // Default 30 minutes
+            monitored_processes: Vec::new(),
+            is_active: false,
+        }
+    }
 }
 
 struct AppState {
@@ -28,13 +51,11 @@ struct StatusResponse {
     time_tracked_sec: u64,
     blocked: bool,
     block_remaining_sec: u64,
+    tracking_duration_limit: u64,
+    block_duration_limit: u64,
+    is_active: bool,
+    monitored_processes: Vec<String>,
 }
-
-const VSCODE_PROCESS_NAME: &str = "Code.exe"; // Windows
-// const TRACKING_DURATION_SEC: u64 = 3600; // 1 hour
-const TRACKING_DURATION_SEC: u64 = 30; // 1 minute
-// const BLOCK_DURATION_SEC: u64 = 1800; // 30 minutes
-const BLOCK_DURATION_SEC: u64 = 60; // 30 minutes
 
 fn get_state_path(app: &AppHandle) -> PathBuf {
     app.path().app_data_dir().expect("failed to get app data dir").join("state.json")
@@ -61,6 +82,54 @@ fn save_state(app: &AppHandle, state: &SavedState) {
 }
 
 #[tauri::command]
+fn get_system_processes(state: tauri::State<Arc<AppState>>) -> Vec<String> {
+    let mut sys = state.system.lock().unwrap();
+    sys.refresh_processes(ProcessesToUpdate::All, true);
+    
+    let mut names: Vec<String> = sys.processes()
+        .values()
+        .map(|p| p.name().to_string_lossy().to_string())
+        .collect();
+    
+    names.sort();
+    names.dedup();
+    names
+}
+
+#[tauri::command]
+fn start_tracking(
+    state: tauri::State<Arc<AppState>>,
+    processes: Vec<String>,
+) -> Result<(), String> {
+    let mut saved = state.state.lock().unwrap();
+    saved.monitored_processes = processes;
+    saved.is_active = true;
+    save_state(&state.app_handle, &saved);
+    Ok(())
+}
+
+#[tauri::command]
+fn stop_tracking(state: tauri::State<Arc<AppState>>) -> Result<(), String> {
+    let mut saved = state.state.lock().unwrap();
+    saved.is_active = false;
+    save_state(&state.app_handle, &saved);
+    Ok(())
+}
+
+#[tauri::command]
+fn update_settings(
+    state: tauri::State<Arc<AppState>>,
+    tracking_duration_sec: u64,
+    block_duration_sec: u64,
+) -> Result<(), String> {
+    let mut saved = state.state.lock().unwrap();
+    saved.tracking_duration_sec = tracking_duration_sec;
+    saved.block_duration_sec = block_duration_sec;
+    save_state(&state.app_handle, &saved);
+    Ok(())
+}
+
+#[tauri::command]
 fn get_status(state: tauri::State<Arc<AppState>>) -> StatusResponse {
     let mut saved = state.state.lock().unwrap();
     let now = Utc::now();
@@ -68,48 +137,35 @@ fn get_status(state: tauri::State<Arc<AppState>>) -> StatusResponse {
     // Check if blocked
     if let Some(block_start) = saved.block_start_time {
         let elapsed = now.signed_duration_since(block_start).num_seconds();
-        if elapsed < BLOCK_DURATION_SEC as i64 {
+        if elapsed < saved.block_duration_sec as i64 {
             return StatusResponse {
                 tracking: false,
-                time_tracked_sec: TRACKING_DURATION_SEC,
+                time_tracked_sec: saved.tracking_duration_sec,
                 blocked: true,
-                block_remaining_sec: (BLOCK_DURATION_SEC as i64 - elapsed) as u64,
+                block_remaining_sec: (saved.block_duration_sec as i64 - elapsed) as u64,
+                tracking_duration_limit: saved.tracking_duration_sec,
+                block_duration_limit: saved.block_duration_sec,
+                is_active: saved.is_active,
+                monitored_processes: saved.monitored_processes.clone(),
             };
         } else {
             // Block finished
             saved.block_start_time = None;
-            saved.tracking_start_time = None;
+            saved.accumulated_time_sec = 0;
+            saved.last_seen_time = None;
             save_state(&state.app_handle, &saved);
         }
-    }
-
-    // Check tracking
-    if let Some(start) = saved.tracking_start_time {
-        let elapsed = now.signed_duration_since(start).num_seconds();
-        if elapsed >= TRACKING_DURATION_SEC as i64 {
-            // Trigger block
-            saved.block_start_time = Some(now);
-            save_state(&state.app_handle, &saved);
-            return StatusResponse {
-                tracking: false,
-                time_tracked_sec: TRACKING_DURATION_SEC,
-                blocked: true,
-                block_remaining_sec: BLOCK_DURATION_SEC,
-            };
-        }
-        return StatusResponse {
-            tracking: true,
-            time_tracked_sec: elapsed as u64,
-            blocked: false,
-            block_remaining_sec: 0,
-        };
     }
 
     StatusResponse {
-        tracking: false,
-        time_tracked_sec: 0,
+        tracking: saved.last_seen_time.is_some(),
+        time_tracked_sec: saved.accumulated_time_sec,
         blocked: false,
         block_remaining_sec: 0,
+        tracking_duration_limit: saved.tracking_duration_sec,
+        block_duration_limit: saved.block_duration_sec,
+        is_active: saved.is_active,
+        monitored_processes: saved.monitored_processes.clone(),
     }
 }
 
@@ -132,10 +188,8 @@ pub fn run() {
                 )?;
             }
 
-            // Enable autostart
             let _ = app.autolaunch().enable();
 
-            // System Tray Setup
             let quit_i = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
             let show_i = MenuItem::with_id(app, "show", "Show/Hide", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show_i, &quit_i])?;
@@ -145,9 +199,7 @@ pub fn run() {
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| {
                     match event.id.as_ref() {
-                        "quit" => {
-                            app.exit(0);
-                        }
+                        "quit" => app.exit(0),
                         "show" => {
                             if let Some(window) = app.get_webview_window("main") {
                                 if window.is_visible().unwrap_or(false) {
@@ -187,66 +239,96 @@ pub fn run() {
 
             app.manage(state.clone());
 
-            // Background task
             tauri::async_runtime::spawn(async move {
                 loop {
-                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    tokio::time::sleep(Duration::from_secs(1)).await;
                     
                     let mut sys_lock = state.system.lock().unwrap();
                     sys_lock.refresh_processes(ProcessesToUpdate::All, true);
                     
                     let processes = sys_lock.processes();
-                    let is_vscode_running = processes.values().any(|p| p.name() == VSCODE_PROCESS_NAME);
                     let is_taskmgr_running = processes.values().any(|p| p.name().to_string_lossy().to_ascii_lowercase().contains("taskmgr"));
-                    drop(sys_lock); // Unlock system
+                    
+                    // Check monitored processes
+                    let mut is_monitored_running = false;
+                    {
+                        // Scope for saved_lock to read monitored_processes
+                        let saved_lock = state.state.lock().unwrap();
+                        if saved_lock.is_active {
+                            for proc_name in &saved_lock.monitored_processes {
+                                if processes.values().any(|p| p.name().to_string_lossy() == *proc_name) {
+                                    is_monitored_running = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    
+                    drop(sys_lock);
 
                     // Handle Task Manager detection
                     if let Some(window) = state.app_handle.get_webview_window("main") {
                         if is_taskmgr_running {
                             let _ = window.set_focus();
                             let _ = window.set_always_on_top(true);
-                        } else {
-                            // Optional: Revert always on top if not blocked? 
-                            // For now, let's only revert if we are not in a blocked state (which we haven't fully implemented "always on top" for yet, but let's be safe)
-                            // Actually, the user only asked to be highlighted when task manager is open. 
-                            // I will revert it to false when task manager is closed to restore normal behavior.
-                            let _ = window.set_always_on_top(false);
                         }
                     }
 
                     let mut saved_lock = state.state.lock().unwrap();
                     let now = Utc::now();
 
+                    if !saved_lock.is_active {
+                        // Not active, do nothing
+                        continue;
+                    }
+
+                    // 1. Check if we are currently blocked
                     if let Some(block_start) = saved_lock.block_start_time {
-                         let elapsed = now.signed_duration_since(block_start).num_seconds();
-                         if elapsed >= BLOCK_DURATION_SEC as i64 {
-                             saved_lock.block_start_time = None;
-                             saved_lock.tracking_start_time = None;
-                             save_state(&state.app_handle, &saved_lock);
-                             // Emit event to frontend to unblock?
-                             let _ = state.app_handle.emit("status-update", ());
-                         }
-                    } else {
-                        if is_vscode_running {
-                            if saved_lock.tracking_start_time.is_none() {
-                                saved_lock.tracking_start_time = Some(now);
-                                save_state(&state.app_handle, &saved_lock);
-                            } else {
-                                // Check if 1 hour passed
-                                let start = saved_lock.tracking_start_time.unwrap();
-                                let elapsed = now.signed_duration_since(start).num_seconds();
-                                if elapsed >= TRACKING_DURATION_SEC as i64 {
-                                    saved_lock.block_start_time = Some(now);
-                                    save_state(&state.app_handle, &saved_lock);
-                                    // Emit event
-                                    let _ = state.app_handle.emit("status-update", ());
+                        let elapsed = now.signed_duration_since(block_start).num_seconds();
+                        if elapsed >= saved_lock.block_duration_sec as i64 {
+                            // Block finished
+                            saved_lock.block_start_time = None;
+                            saved_lock.accumulated_time_sec = 0;
+                            saved_lock.last_seen_time = None;
+                            save_state(&state.app_handle, &saved_lock);
+                            let _ = state.app_handle.emit("status-update", ());
+                            
+                            if !is_taskmgr_running {
+                                if let Some(window) = state.app_handle.get_webview_window("main") {
+                                    let _ = window.set_always_on_top(false);
                                 }
                             }
-                        } else {
-                            // VS Code not running. Reset timer?
-                            if saved_lock.tracking_start_time.is_some() {
-                                saved_lock.tracking_start_time = None;
+                        }
+                    } else {
+                        // Not blocked. Check monitored processes usage.
+                        if is_monitored_running {
+                            if let Some(last_seen) = saved_lock.last_seen_time {
+                                let since_last = now.signed_duration_since(last_seen).num_seconds();
+                                if since_last > 0 && since_last < 60 { 
+                                    saved_lock.accumulated_time_sec += since_last as u64;
+                                }
+                            }
+                            
+                            saved_lock.last_seen_time = Some(now);
+                            
+                            if saved_lock.accumulated_time_sec >= saved_lock.tracking_duration_sec {
+                                saved_lock.block_start_time = Some(now);
                                 save_state(&state.app_handle, &saved_lock);
+                                let _ = state.app_handle.emit("status-update", ());
+                            } else {
+                                save_state(&state.app_handle, &saved_lock);
+                            }
+                        } else {
+                            // Monitored processes NOT running.
+                            if let Some(last_seen) = saved_lock.last_seen_time {
+                                let time_since_last_seen = now.signed_duration_since(last_seen).num_seconds();
+                                
+                                if time_since_last_seen >= saved_lock.block_duration_sec as i64 {
+                                    saved_lock.accumulated_time_sec = 0;
+                                    saved_lock.last_seen_time = None;
+                                    save_state(&state.app_handle, &saved_lock);
+                                    let _ = state.app_handle.emit("status-update", ());
+                                }
                             }
                         }
                     }
@@ -255,7 +337,7 @@ pub fn run() {
 
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![get_status])
+        .invoke_handler(tauri::generate_handler![get_status, update_settings, get_system_processes, start_tracking, stop_tracking])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
